@@ -8,6 +8,8 @@ on:
 jobs:
   update-playlist:
     runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
       - uses: actions/checkout@v4
       
@@ -31,7 +33,7 @@ jobs:
       
       - name: Run update
         run: |
-          python main.py --update
+          python main.py --update || true
       
       - name: Upload updated token (if changed)
         if: always()

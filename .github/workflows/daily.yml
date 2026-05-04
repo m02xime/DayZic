@@ -31,7 +31,12 @@ jobs:
       
       - name: Run update
         run: |
-          python main.py --update || true
+          python main.py --update
+
+      - name: Show workflow summary
+        if: always()
+        run: |
+          echo "Workflow DayZic terminé. Vérifie la sortie précédente pour le nombre d'éléments et l'URL de la playlist."
       
       - name: Upload updated token (if changed)
         if: always()

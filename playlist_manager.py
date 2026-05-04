@@ -1,6 +1,7 @@
 import os
 import json
 import random
+from datetime import date
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -167,13 +168,19 @@ class YouTubePlaylistManager:
     def build_candidate_list(self, config):
         # stratégie simple: prendre un bloc depuis les favoris puis compléter par découvertes
         max_duration = config.get('max_duration_seconds')
+        today_seed = int(date.today().strftime('%Y%m%d'))
+        random.seed(today_seed)
         liked = self.fetch_liked_videos(limit=config.get('max_from_liked', 12), max_duration_seconds=max_duration)
         # créer des requêtes pour découverte: mélanger genres + mots aléatoires
         genres = config.get('genres', [])
+        if genres:
+            rotation = today_seed % len(genres)
+            genres = genres[rotation:] + genres[:rotation]
         queries = []
         for g in genres:
             queries.append(f"{g} songs")
             queries.append(f"best {g} 2024")
+            queries.append(f"{g} mix today")
         # si on a des liked, extraire quelques mots-clés des titres via API minimal (ici on recherche par id -> titre)
         extra_q = []
         try:

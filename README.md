@@ -47,11 +47,11 @@ python main.py --update
 Automatisation:
 
 - **GitHub Actions** (recommandé, pas besoin de PC allumé):
+
   1. Push le projet sur GitHub
   2. Suis le guide [GITHUB_ACTIONS_SETUP.md](GITHUB_ACTIONS_SETUP.md)
   3. Ou exécute: `.\setup-github-secrets.ps1` (PowerShell, Windows)
   4. Le workflow met à jour la playlist automatiquement **chaque jour à 08:00 UTC**
-
 - **Windows Task Scheduler** (alternative locale):
   Crée une tâche qui lance `python d:\games\Dayzic\main.py --update` chaque jour à l'heure souhaitée.
 
@@ -68,5 +68,3 @@ Notes:
 
 - L'API YouTube impose des quotas; adapter la fréquence et le nombre d'appels si nécessaire.
 - Le script utilise une stratégie simple: mélanger favoris (liked) et découvertes (recherche par mots-clés/genres). Vous pouvez enrichir l'algorithme plus tard.
-
-Souhaitez-vous que j'installe aussi le workflow GitHub Actions ou que je génère la commande pour le Planificateur Windows ?

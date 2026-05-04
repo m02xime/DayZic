@@ -2,7 +2,7 @@ name: DayZic daily update
 
 on:
   schedule:
-    - cron: '0 8 * * *' # chaque jour à 08:00 UTC
+    - cron: '0 5 * * *' # chaque jour à 05:00 UTC
   workflow_dispatch: {}
 
 jobs:

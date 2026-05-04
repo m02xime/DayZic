@@ -1,0 +1,43 @@
+name: DayZic daily update
+
+on:
+  schedule:
+    - cron: '0 8 * * *' # chaque jour à 08:00 UTC
+  workflow_dispatch: {}
+
+jobs:
+  update-playlist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      
+      - name: Write credentials
+        env:
+          CREDS_JSON: ${{ secrets.GOOGLE_CREDENTIALS }}
+          TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN }}
+        run: |
+          echo "$CREDS_JSON" > credentials.json
+          echo "$TOKEN_JSON" > token.json
+      
+      - name: Run update
+        run: |
+          python main.py --update
+      
+      - name: Upload updated token (if changed)
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: token-backup
+          path: token.json
+          retention-days: 1
+

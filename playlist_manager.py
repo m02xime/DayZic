@@ -26,6 +26,7 @@ class YouTubePlaylistManager:
             'videos': {},
             'channels': {},
             'tokens': {},
+            'styles': {},
             'last_run': None,
         }
 
@@ -65,6 +66,23 @@ class YouTubePlaylistManager:
             'music', 'song', 'songs', 'lyrics', 'lyric', 'live', 'remix', 'mix', 'version', 'feat', 'ft', 'best'
         }
         return [token for token in tokens if token not in stopwords]
+
+    def _style_hints(self, text):
+        normalized = self._normalize_text(text)
+        style_map = {
+            'rap': ['rap', 'hip hop', 'hiphop', 'trap', 'drill', 'rnb', 'fr rap', 'french rap'],
+            'rock': ['rock', 'alternative', 'indie', 'punk', 'metal', 'grunge'],
+            'pop': ['pop', 'dance', 'electro', 'edm', 'house', 'synth'],
+            'shatta': ['shatta', 'dancehall', 'reggae', 'afrobeats', 'afro'],
+            'latin': ['latin', 'reggaeton', 'bachata', 'salsa', 'mambo'],
+            'ambient': ['ambient', 'lofi', 'chill', 'instrumental', 'study'],
+            'soul': ['soul', 'funk', 'gospel', 'blues', 'jazz'],
+        }
+        hints = []
+        for style, keywords in style_map.items():
+            if any(keyword in normalized for keyword in keywords):
+                hints.append(style)
+        return hints
 
     def _fetch_video_metadata(self, video_ids):
         if not video_ids:
@@ -167,6 +185,22 @@ class YouTubePlaylistManager:
             queries.append(f"{genre} songs")
             queries.append(f"{genre} official audio")
             queries.append(f"best {genre} 2024")
+            queries.append(f"{genre} music video")
+            queries.append(f"{genre} mix")
+
+        style_entries = state.get('styles', {})
+        top_styles = sorted(
+            ((style, data.get('weight', 0.0)) for style, data in style_entries.items()),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )
+        for style, weight in top_styles[:6]:
+            if weight < 1:
+                continue
+            queries.append(f"{style} songs")
+            queries.append(f"{style} official audio")
+            queries.append(f"{style} music")
+            queries.append(f"{style} mix")
 
         token_entries = state.get('tokens', {})
         top_tokens = sorted(
@@ -174,11 +208,50 @@ class YouTubePlaylistManager:
             key=lambda entry: entry[1],
             reverse=True,
         )
-        for token, weight in top_tokens[:6]:
+        for token, weight in top_tokens[:10]:
             if weight < 2:
                 continue
             queries.append(f"{token} song")
             queries.append(f"{token} music")
+            queries.append(f"{token} official audio")
+        return list(dict.fromkeys(queries))
+
+    def _build_exploration_queries(self, state, config):
+        queries = []
+        style_entries = state.get('styles', {})
+        top_styles = sorted(
+            ((style, data.get('weight', 0.0)) for style, data in style_entries.items()),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )
+        for style, weight in top_styles[:4]:
+            if weight < 1:
+                continue
+            queries.extend([
+                f"{style} music video",
+                f"{style} playlist",
+                f"{style} songs 2024",
+            ])
+
+        token_entries = state.get('tokens', {})
+        top_tokens = sorted(
+            ((token, data.get('weight', 0.0)) for token, data in token_entries.items()),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )
+        for token, weight in top_tokens[:8]:
+            if weight < 2:
+                continue
+            queries.extend([
+                f"{token} playlist",
+                f"{token} music video",
+                f"{token} songs 2024",
+            ])
+
+        generic_templates = ['official audio', 'music video', 'song', 'album track', 'playlist']
+        for genre in config.get('genres', [])[:6]:
+            for template in generic_templates[:3]:
+                queries.append(f"{genre} {template}")
         return list(dict.fromkeys(queries))
 
     def _update_learning_state(self, state, selected_items):
@@ -211,6 +284,13 @@ class YouTubePlaylistManager:
                 token_entry['weight'] = float(token_entry.get('weight', 0.0) or 0.0) + 1.0
                 token_entry['count'] = int(token_entry.get('count', 0) or 0) + 1
                 tokens[token] = token_entry
+
+            styles = state.setdefault('styles', {})
+            for style in self._style_hints(title):
+                style_entry = styles.get(style, {'weight': 0.0, 'count': 0})
+                style_entry['weight'] = float(style_entry.get('weight', 0.0) or 0.0) + 1.0
+                style_entry['count'] = int(style_entry.get('count', 0) or 0) + 1
+                styles[style] = style_entry
 
     def authenticate(self, interactive=False):
         if os.path.exists(TOKEN_FILE):
@@ -379,15 +459,45 @@ class YouTubePlaylistManager:
         max_duration = config.get('max_duration_seconds')
         min_duration = config.get('min_duration_seconds', 61)
         playlist_size = config.get('playlist_size', 40)
+        target_playlist_duration_seconds = config.get('target_playlist_duration_seconds', 7200)
+        max_playlist_items = config.get('max_playlist_items', max(playlist_size, 60))
         liked_limit = config.get('max_from_liked', 12)
         discovery_limit = config.get('max_from_discovery', playlist_size)
+        search_results_per_query = config.get('search_results_per_query', 10)
 
         today_seed = int(date.today().strftime('%Y%m%d'))
         random.seed(today_seed)
 
         liked = self.fetch_liked_videos(limit=liked_limit, max_duration_seconds=max_duration)
         adaptive_queries = self._build_adaptive_queries(state, config)
-        discovered = self.discover_by_queries(adaptive_queries, per_query=6, max_duration_seconds=max_duration)
+        exploration_queries = self._build_exploration_queries(state, config)
+
+        discovered = []
+        seen_discovered = set()
+        query_batches = [adaptive_queries, exploration_queries]
+        target_pool = max(playlist_size * 4, 80)
+        for query_batch in query_batches:
+            if not query_batch:
+                continue
+            batch_results = self.discover_by_queries(query_batch, per_query=search_results_per_query, max_duration_seconds=max_duration)
+            for vid in batch_results:
+                if vid in seen_discovered:
+                    continue
+                seen_discovered.add(vid)
+                discovered.append(vid)
+            if len(discovered) >= target_pool:
+                break
+
+        if len(discovered) < target_pool:
+            fallback_queries = ['official audio', 'music video', 'song']
+            fallback_results = self.discover_by_queries(fallback_queries, per_query=search_results_per_query, max_duration_seconds=max_duration)
+            for vid in fallback_results:
+                if vid in seen_discovered:
+                    continue
+                seen_discovered.add(vid)
+                discovered.append(vid)
+                if len(discovered) >= target_pool:
+                    break
 
         candidate_ids = list(dict.fromkeys(liked + discovered))
         metadata_items = self._fetch_video_metadata(candidate_ids)
@@ -408,15 +518,16 @@ class YouTubePlaylistManager:
 
         scored_items.sort(key=lambda entry: (entry['score'], entry['novelty'], entry['seconds']), reverse=True)
 
-        max_exploration = min(discovery_limit, max(6, int(playlist_size * max(0.20, 0.45 - (int(state.get('run_count', 0) or 0) * 0.01)))))
+        max_exploration = min(discovery_limit, max(6, int(max_playlist_items * max(0.20, 0.45 - (int(state.get('run_count', 0) or 0) * 0.01)))))
         selected = []
         selected_ids = set()
         channel_counts = Counter()
+        selected_duration = 0
 
         novel_candidates = [entry for entry in scored_items if state.get('videos', {}).get(entry['id'], {}).get('selection_count', 0) == 0]
 
         for entry in novel_candidates:
-            if len(selected) >= max_exploration:
+            if len(selected) >= max_exploration or selected_duration >= target_playlist_duration_seconds:
                 break
             channel = entry['channel'] or 'unknown'
             if channel_counts[channel] >= 2:
@@ -424,9 +535,10 @@ class YouTubePlaylistManager:
             selected.append(entry)
             selected_ids.add(entry['id'])
             channel_counts[channel] += 1
+            selected_duration += entry['seconds']
 
         for entry in scored_items:
-            if len(selected) >= playlist_size:
+            if len(selected) >= max_playlist_items or selected_duration >= target_playlist_duration_seconds:
                 break
             if entry['id'] in selected_ids:
                 continue
@@ -436,8 +548,12 @@ class YouTubePlaylistManager:
             selected.append(entry)
             selected_ids.add(entry['id'])
             channel_counts[channel] += 1
+            selected_duration += entry['seconds']
 
+        state['last_playlist_duration_seconds'] = selected_duration
+        state['last_playlist_item_count'] = len(selected)
+        state['last_playlist_target_duration_seconds'] = target_playlist_duration_seconds
         self._update_learning_state(state, [entry['item'] for entry in selected])
         self.save_learning_state(state)
 
-        return [entry['id'] for entry in selected][: playlist_size]
+        return [entry['id'] for entry in selected]

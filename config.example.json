@@ -1,10 +1,13 @@
 {
   "playlist_name": "DayZic",
   "playlist_size": 40,
+  "max_playlist_items": 60,
   "max_from_liked": 12,
   "max_from_discovery": 28,
   "min_duration_seconds": 61,
   "max_duration_seconds": 300,
   "target_duration_seconds": 240,
+  "target_playlist_duration_seconds": 7200,
+  "search_results_per_query": 10,
   "genres": ["rap fr", "pop", "shatta", "nirvana", "radiohead", "french hip hop", "grime", "alternative rock"]
 }

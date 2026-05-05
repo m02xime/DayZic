@@ -24,9 +24,12 @@ Configuration:
 - Paramètres dans `config.json`:
   - `playlist_name`: nom de la playlist (défaut: "DayZic").
   - `playlist_size`: nombre de morceaux par jour (défaut: 40).
+  - `max_playlist_items`: plafond de sécurité sur le nombre total de titres générés (défaut: 60).
   - `min_duration_seconds`: durée minimale des vidéos en secondes (défaut: 61 pour exclure les Shorts).
   - `max_duration_seconds`: durée maximale des vidéos en secondes (défaut: 300 = 5 min).
   - `target_duration_seconds`: durée cible privilégiée par le score interne (défaut: 240 = 4 min).
+  - `target_playlist_duration_seconds`: durée totale visée pour la playlist (défaut: 7200 = environ 2 h).
+  - `search_results_per_query`: nombre de résultats récupérés par requête de recherche (défaut: 10).
   - `genres`: liste des styles musicaux à chercher (ex: "rap fr", "pop", "nirvana", "radiohead").
 
 Authentification initiale:
@@ -69,5 +72,5 @@ Fichiers principaux:
 Notes:
 
 - L'API YouTube impose des quotas; adapter la fréquence et le nombre d'appels si nécessaire.
-- Le script garde un état d'apprentissage local dans `dayzic_state.json` pour renforcer les titres, canaux et mots-clés qui reviennent souvent dans les playlists générées.
-- Le moteur privilégie désormais les vidéos de catégorie Musique, applique une durée minimale pour écarter les Shorts et maintient une part de découverte contrôlée.
+- Le script garde un état d'apprentissage local dans `dayzic_state.json` pour renforcer les titres, canaux, mots-clés et styles qui reviennent souvent dans les playlists générées.
+- Le moteur privilégie désormais les vidéos de catégorie Musique, applique une durée minimale pour écarter les Shorts, lance des passes de découverte progressives pour faire évoluer les genres au fil du temps et remplit la playlist jusqu'à environ 2 heures.

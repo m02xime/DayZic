@@ -3,6 +3,8 @@
   "playlist_size": 40,
   "max_from_liked": 12,
   "max_from_discovery": 28,
+  "min_duration_seconds": 61,
   "max_duration_seconds": 300,
+  "target_duration_seconds": 240,
   "genres": ["rap fr", "pop", "shatta", "nirvana", "radiohead", "french hip hop", "grime", "alternative rock"]
 }

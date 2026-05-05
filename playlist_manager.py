@@ -1,6 +1,9 @@
 import os
 import json
 import random
+import re
+import unicodedata
+from collections import Counter
 from datetime import date
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
@@ -9,12 +12,205 @@ from googleapiclient.discovery import build
 
 TOKEN_FILE = 'token.json'
 CREDENTIALS_FILE = 'credentials.json'
+LEARNING_STATE_FILE = 'dayzic_state.json'
 
 class YouTubePlaylistManager:
     def __init__(self, scopes=None):
         self.scopes = scopes or ['https://www.googleapis.com/auth/youtube']
         self.creds = None
         self.service = None
+
+    def _default_learning_state(self):
+        return {
+            'run_count': 0,
+            'videos': {},
+            'channels': {},
+            'tokens': {},
+            'last_run': None,
+        }
+
+    def load_learning_state(self):
+        state = self._default_learning_state()
+        if not os.path.exists(LEARNING_STATE_FILE):
+            return state
+        try:
+            with open(LEARNING_STATE_FILE, 'r', encoding='utf8') as file_handle:
+                loaded = json.load(file_handle)
+            if isinstance(loaded, dict):
+                state.update({key: value for key, value in loaded.items() if key in state})
+        except Exception:
+            return state
+        return state
+
+    def save_learning_state(self, state):
+        try:
+            with open(LEARNING_STATE_FILE, 'w', encoding='utf8') as file_handle:
+                json.dump(state, file_handle, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _normalize_text(self, text):
+        normalized = unicodedata.normalize('NFKD', text or '').encode('ascii', 'ignore').decode('ascii').lower()
+        return normalized
+
+    def _tokenize(self, text):
+        normalized = self._normalize_text(text)
+        tokens = re.findall(r"[a-z0-9]+", normalized)
+        return [token for token in tokens if len(token) >= 3]
+
+    def _music_keywords(self, text):
+        tokens = self._tokenize(text)
+        stopwords = {
+            'the', 'and', 'for', 'with', 'from', 'this', 'that', 'you', 'your', 'official', 'audio', 'video',
+            'music', 'song', 'songs', 'lyrics', 'lyric', 'live', 'remix', 'mix', 'version', 'feat', 'ft', 'best'
+        }
+        return [token for token in tokens if token not in stopwords]
+
+    def _fetch_video_metadata(self, video_ids):
+        if not video_ids:
+            return []
+        if not self.service:
+            self.authenticate()
+        items = []
+        try:
+            for i in range(0, len(video_ids), 50):
+                batch = video_ids[i:i + 50]
+                resp = self.service.videos().list(part='snippet,contentDetails', id=','.join(batch), maxResults=50).execute()
+                items.extend(resp.get('items', []))
+        except Exception:
+            return []
+        return items
+
+    def _is_music_video(self, item):
+        snippet = item.get('snippet', {})
+        return str(snippet.get('categoryId', '')) == '10'
+
+    def _source_bonus(self, video_id, liked_ids):
+        if video_id in liked_ids:
+            return 1.0
+        return 0.6
+
+    def _duration_score(self, seconds, target_seconds, max_duration_seconds):
+        if seconds < 61:
+            return 0.0
+        upper_bound = max(max_duration_seconds or seconds, target_seconds, 1)
+        spread = max(45, min(upper_bound // 2, 180))
+        distance = abs(seconds - target_seconds)
+        score = 1.0 - min(distance / float(spread), 1.0)
+        return max(0.0, score)
+
+    def _score_candidate(self, item, state, liked_ids, config):
+        video_id = item.get('id')
+        snippet = item.get('snippet', {})
+        content_details = item.get('contentDetails', {})
+        title = snippet.get('title', '')
+        channel_title = snippet.get('channelTitle', '')
+        seconds = self._iso8601_to_seconds(content_details.get('duration', 'PT0S'))
+        target_seconds = config.get('target_duration_seconds', 240)
+        max_duration_seconds = config.get('max_duration_seconds')
+
+        token_score = 0.0
+        state_tokens = state.get('tokens', {})
+        for token in self._music_keywords(title):
+            token_entry = state_tokens.get(token)
+            if token_entry:
+                token_score += min(token_entry.get('weight', 0.0), 8.0) * 0.12
+
+        channel_entry = state.get('channels', {}).get(channel_title, {})
+        channel_score = min(channel_entry.get('weight', 0.0), 12.0) * 0.1
+
+        video_entry = state.get('videos', {}).get(video_id, {})
+        selection_count = int(video_entry.get('selection_count', 0) or 0)
+        novelty_score = 1.4 if selection_count == 0 else max(0.15, 1.2 / (selection_count + 1))
+
+        recent_run = int(video_entry.get('last_run', 0) or 0)
+        run_gap = max(0, int(state.get('run_count', 0)) - recent_run)
+        recency_penalty = 1.0
+        if run_gap <= 1:
+            recency_penalty = 0.25
+        elif run_gap <= 3:
+            recency_penalty = 0.6
+        elif run_gap <= 7:
+            recency_penalty = 0.85
+
+        duration_score = self._duration_score(seconds, target_seconds, max_duration_seconds)
+        source_score = self._source_bonus(video_id, liked_ids)
+        music_bonus = 1.0 if self._is_music_video(item) else 0.0
+
+        total = (
+            2.0 * source_score +
+            2.5 * novelty_score +
+            2.0 * duration_score +
+            1.8 * token_score +
+            1.0 * channel_score +
+            1.5 * music_bonus
+        ) * recency_penalty
+
+        return {
+            'id': video_id,
+            'score': total,
+            'novelty': novelty_score,
+            'channel': channel_title,
+            'title': title,
+            'seconds': seconds,
+            'item': item,
+        }
+
+    def _build_adaptive_queries(self, state, config):
+        queries = []
+        base_genres = list(config.get('genres', []))
+        run_count = int(state.get('run_count', 0) or 0)
+        if base_genres:
+            rotation = run_count % len(base_genres)
+            base_genres = base_genres[rotation:] + base_genres[:rotation]
+        for genre in base_genres:
+            queries.append(f"{genre} songs")
+            queries.append(f"{genre} official audio")
+            queries.append(f"best {genre} 2024")
+
+        token_entries = state.get('tokens', {})
+        top_tokens = sorted(
+            ((token, data.get('weight', 0.0)) for token, data in token_entries.items()),
+            key=lambda entry: entry[1],
+            reverse=True,
+        )
+        for token, weight in top_tokens[:6]:
+            if weight < 2:
+                continue
+            queries.append(f"{token} song")
+            queries.append(f"{token} music")
+        return list(dict.fromkeys(queries))
+
+    def _update_learning_state(self, state, selected_items):
+        state['run_count'] = int(state.get('run_count', 0) or 0) + 1
+        state['last_run'] = date.today().isoformat()
+        videos = state.setdefault('videos', {})
+        channels = state.setdefault('channels', {})
+        tokens = state.setdefault('tokens', {})
+
+        for item in selected_items:
+            video_id = item['id']
+            snippet = item.get('snippet', {})
+            title = snippet.get('title', '')
+            channel_title = snippet.get('channelTitle', '')
+
+            video_entry = videos.get(video_id, {'selection_count': 0, 'last_run': 0})
+            video_entry['selection_count'] = int(video_entry.get('selection_count', 0) or 0) + 1
+            video_entry['last_run'] = state['run_count']
+            video_entry['title'] = title
+            video_entry['channel'] = channel_title
+            videos[video_id] = video_entry
+
+            channel_entry = channels.get(channel_title, {'weight': 0.0, 'count': 0})
+            channel_entry['weight'] = float(channel_entry.get('weight', 0.0) or 0.0) + 1.0
+            channel_entry['count'] = int(channel_entry.get('count', 0) or 0) + 1
+            channels[channel_title] = channel_entry
+
+            for token in self._music_keywords(title):
+                token_entry = tokens.get(token, {'weight': 0.0, 'count': 0})
+                token_entry['weight'] = float(token_entry.get('weight', 0.0) or 0.0) + 1.0
+                token_entry['count'] = int(token_entry.get('count', 0) or 0) + 1
+                tokens[token] = token_entry
 
     def authenticate(self, interactive=False):
         if os.path.exists(TOKEN_FILE):
@@ -154,7 +350,14 @@ class YouTubePlaylistManager:
         found = []
         for q in queries:
             try:
-                resp = self.service.search().list(part='id,snippet', q=q, type='video', maxResults=per_query, order='relevance').execute()
+                resp = self.service.search().list(
+                    part='id,snippet',
+                    q=q,
+                    type='video',
+                    videoCategoryId='10',
+                    maxResults=per_query,
+                    order='relevance'
+                ).execute()
                 for it in resp.get('items', []):
                     vid = it['id'].get('videoId')
                     if vid:
@@ -169,47 +372,72 @@ class YouTubePlaylistManager:
         return uniq
 
     def build_candidate_list(self, config):
-        # stratégie simple: prendre un bloc depuis les favoris puis compléter par découvertes
+        if not self.service:
+            self.authenticate()
+
+        state = self.load_learning_state()
         max_duration = config.get('max_duration_seconds')
+        min_duration = config.get('min_duration_seconds', 61)
+        playlist_size = config.get('playlist_size', 40)
+        liked_limit = config.get('max_from_liked', 12)
+        discovery_limit = config.get('max_from_discovery', playlist_size)
+
         today_seed = int(date.today().strftime('%Y%m%d'))
         random.seed(today_seed)
-        liked = self.fetch_liked_videos(limit=config.get('max_from_liked', 12), max_duration_seconds=max_duration)
-        # créer des requêtes pour découverte: mélanger genres + mots aléatoires
-        genres = config.get('genres', [])
-        if genres:
-            rotation = today_seed % len(genres)
-            genres = genres[rotation:] + genres[:rotation]
-        queries = []
-        for g in genres:
-            queries.append(f"{g} songs")
-            queries.append(f"best {g} 2024")
-            queries.append(f"{g} mix today")
-        # si on a des liked, extraire quelques mots-clés des titres via API minimal (ici on recherche par id -> titre)
-        extra_q = []
-        try:
-            if liked:
-                resp = self.service.videos().list(part='snippet', id=','.join(liked[:5])).execute()
-                for it in resp.get('items', []):
-                    title = it['snippet'].get('title','')
-                    words = [w for w in title.split() if len(w) > 3]
-                    if words:
-                        extra_q.append(' '.join(words[:2]))
-        except Exception:
-            pass
-        queries.extend(extra_q)
-        random.shuffle(queries)
-        discovered = self.discover_by_queries(queries, per_query=6, max_duration_seconds=max_duration)
-        # mélange final
-        candidates = []
-        # Inclure un sous-ensemble de liked (si présent)
-        if liked:
-            random.shuffle(liked)
-            take_liked = liked[: config.get('max_from_liked', 12)]
-            candidates.extend(take_liked)
-        # compléter par découvertes uniques
-        for vid in discovered:
-            if vid not in candidates:
-                candidates.append(vid)
-        # couper au maximum souhaité
-        max_size = config.get('playlist_size', 40)
-        return candidates[: max_size * 2]
+
+        liked = self.fetch_liked_videos(limit=liked_limit, max_duration_seconds=max_duration)
+        adaptive_queries = self._build_adaptive_queries(state, config)
+        discovered = self.discover_by_queries(adaptive_queries, per_query=6, max_duration_seconds=max_duration)
+
+        candidate_ids = list(dict.fromkeys(liked + discovered))
+        metadata_items = self._fetch_video_metadata(candidate_ids)
+
+        liked_ids = set(liked)
+        scored_items = []
+        for item in metadata_items:
+            snippet = item.get('snippet', {})
+            content_details = item.get('contentDetails', {})
+            seconds = self._iso8601_to_seconds(content_details.get('duration', 'PT0S'))
+            if seconds < min_duration:
+                continue
+            if max_duration and seconds > max_duration:
+                continue
+            if not self._is_music_video(item):
+                continue
+            scored_items.append(self._score_candidate(item, state, liked_ids, config))
+
+        scored_items.sort(key=lambda entry: (entry['score'], entry['novelty'], entry['seconds']), reverse=True)
+
+        max_exploration = min(discovery_limit, max(6, int(playlist_size * max(0.20, 0.45 - (int(state.get('run_count', 0) or 0) * 0.01)))))
+        selected = []
+        selected_ids = set()
+        channel_counts = Counter()
+
+        novel_candidates = [entry for entry in scored_items if state.get('videos', {}).get(entry['id'], {}).get('selection_count', 0) == 0]
+
+        for entry in novel_candidates:
+            if len(selected) >= max_exploration:
+                break
+            channel = entry['channel'] or 'unknown'
+            if channel_counts[channel] >= 2:
+                continue
+            selected.append(entry)
+            selected_ids.add(entry['id'])
+            channel_counts[channel] += 1
+
+        for entry in scored_items:
+            if len(selected) >= playlist_size:
+                break
+            if entry['id'] in selected_ids:
+                continue
+            channel = entry['channel'] or 'unknown'
+            if channel_counts[channel] >= 3:
+                continue
+            selected.append(entry)
+            selected_ids.add(entry['id'])
+            channel_counts[channel] += 1
+
+        self._update_learning_state(state, [entry['item'] for entry in selected])
+        self.save_learning_state(state)
+
+        return [entry['id'] for entry in selected][: playlist_size]

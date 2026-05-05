@@ -98,7 +98,7 @@ class YouTubePlaylistManager:
         seconds = int(match.group(3) or 0)
         return hours * 3600 + minutes * 60 + seconds
 
-    def filter_by_duration(self, video_ids, max_duration_seconds):
+    def filter_by_duration(self, video_ids, min_duration_seconds=None, max_duration_seconds=None):
         """Filtrer les vidéos par durée (en secondes)."""
         if not video_ids or not self.service:
             return video_ids
@@ -111,8 +111,11 @@ class YouTubePlaylistManager:
                 for item in resp.get('items', []):
                     duration_str = item.get('contentDetails', {}).get('duration', 'PT0S')
                     seconds = self._iso8601_to_seconds(duration_str)
-                    if seconds < max_duration_seconds:
-                        filtered.append(item['id'])
+                    if min_duration_seconds is not None and seconds < min_duration_seconds:
+                        continue
+                    if max_duration_seconds is not None and seconds > max_duration_seconds:
+                        continue
+                    filtered.append(item['id'])
         except Exception:
             return video_ids  # si erreur, retourner tout
         return filtered
@@ -142,7 +145,7 @@ class YouTubePlaylistManager:
             return []
         # filtrer par durée si spécifié
         if max_duration_seconds:
-            liked = self.filter_by_duration(liked, max_duration_seconds)
+            liked = self.filter_by_duration(liked, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
         return liked[:limit]
 
     def discover_by_queries(self, queries, per_query=5, max_duration_seconds=None):
@@ -162,7 +165,7 @@ class YouTubePlaylistManager:
         uniq = list(dict.fromkeys(found))
         # filtrer par durée si spécifié
         if max_duration_seconds:
-            uniq = self.filter_by_duration(uniq, max_duration_seconds)
+            uniq = self.filter_by_duration(uniq, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
         return uniq
 
     def build_candidate_list(self, config):

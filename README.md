@@ -24,7 +24,7 @@ Configuration:
 - Paramètres dans `config.json`:
   - `playlist_name`: nom de la playlist (défaut: "DayZic").
   - `playlist_size`: nombre de morceaux par jour (défaut: 40).
-  - `max_duration_seconds`: durée maximale des vidéos en secondes (défaut: 300 = 5 min).
+  - `max_duration_seconds`: durée maximale des vidéos en secondes (défaut: 300 = 5 min). Les vidéos de moins de 61 s sont automatiquement exclues pour éviter les Shorts.
   - `genres`: liste des styles musicaux à chercher (ex: "rap fr", "pop", "nirvana", "radiohead").
 
 Authentification initiale:

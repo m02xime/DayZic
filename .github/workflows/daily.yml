@@ -38,6 +38,14 @@ jobs:
         run: |
           echo "Workflow DayZic terminé. Vérifie la sortie précédente pour le nombre d'éléments et l'URL de la playlist."
       
+      - name: Upload dayzic state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dayzic-state
+          path: dayzic_state.json
+          retention-days: 7
+
       - name: Upload updated token (if changed)
         if: always()
         uses: actions/upload-artifact@v7

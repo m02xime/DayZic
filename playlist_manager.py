@@ -3,6 +3,7 @@ import json
 import random
 import re
 import unicodedata
+import sys
 from collections import Counter
 from datetime import date
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -39,16 +40,23 @@ class YouTubePlaylistManager:
                 loaded = json.load(file_handle)
             if isinstance(loaded, dict):
                 state.update({key: value for key, value in loaded.items() if key in state})
-        except Exception:
+        except Exception as e:
+            print(f"Erreur lecture {LEARNING_STATE_FILE}: {e}", file=sys.stderr)
             return state
         return state
 
     def save_learning_state(self, state):
         try:
-            with open(LEARNING_STATE_FILE, 'w', encoding='utf8') as file_handle:
+            tmp = LEARNING_STATE_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf8') as file_handle:
                 json.dump(state, file_handle, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+            try:
+                os.replace(tmp, LEARNING_STATE_FILE)
+            except Exception:
+                # fallback to rename if replace not available
+                os.rename(tmp, LEARNING_STATE_FILE)
+        except Exception as e:
+            print(f"Erreur écriture {LEARNING_STATE_FILE}: {e}", file=sys.stderr)
 
     def _normalize_text(self, text):
         normalized = unicodedata.normalize('NFKD', text or '').encode('ascii', 'ignore').decode('ascii').lower()

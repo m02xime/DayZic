@@ -54,6 +54,10 @@ def main():
                 raise SystemExit(
                     'YouTube Data API v3 n\'est pas activée sur ce projet Google Cloud. Activez-la dans APIs et services > Bibliothèque, puis attendez quelques minutes et relancez python main.py --update.'
                 ) from error
+            if 'quotaExceeded' in error_text or 'youtube.quota' in error_text:
+                raise SystemExit(
+                    'Quota YouTube API dépassé pour aujourd\'hui. Réduisez le nombre d\'appels, attendez la réinitialisation du quota (généralement le lendemain), puis relancez python main.py --update.'
+                ) from error
             raise
         return
 

@@ -1,6 +1,7 @@
 # Fichiers d'authentification et tokens
 credentials.json
 token.json
+dayzic_state.json
 
 # Python
 __pycache__/

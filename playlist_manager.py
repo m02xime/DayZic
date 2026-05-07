@@ -75,6 +75,23 @@ class YouTubePlaylistManager:
         }
         return [token for token in tokens if token not in stopwords]
 
+    def _canonical_title(self, title):
+        """Retourne une version canonique du titre pour éviter les doublons de morceau."""
+        normalized = self._normalize_text(title or '')
+        # Enlève le contenu entre parenthèses/crochets : (Live), [Remastered], etc.
+        normalized = re.sub(r'[\(\[].*?[\)\]]', ' ', normalized)
+        # Uniformise séparateurs fréquents dans les titres YouTube.
+        normalized = normalized.replace('-', ' ').replace('_', ' ')
+        tokens = re.findall(r"[a-z0-9]+", normalized)
+        # Retire les marqueurs de version/format, pas le "coeur" du morceau.
+        version_noise = {
+            'official', 'video', 'audio', 'lyrics', 'lyric', 'remastered', 'remaster', 'hd', 'hq', '4k',
+            'live', 'edit', 'version', 'visualizer', 'mv', 'clip', 'uncut', 'extended', 'instrumental',
+            'acoustic', 'mono', 'stereo', 'explicit', 'clean', 'topic'
+        }
+        canonical_tokens = [token for token in tokens if token not in version_noise]
+        return ' '.join(canonical_tokens).strip()
+
     def _style_hints(self, text):
         normalized = self._normalize_text(text)
         style_map = {
@@ -262,6 +279,11 @@ class YouTubePlaylistManager:
                 queries.append(f"{genre} {template}")
         return list(dict.fromkeys(queries))
 
+    def _limit_queries(self, queries, limit):
+        if limit is None or limit <= 0:
+            return []
+        return queries[:limit]
+
     def _update_learning_state(self, state, selected_items):
         state['run_count'] = int(state.get('run_count', 0) or 0) + 1
         state['last_run'] = date.today().isoformat()
@@ -432,10 +454,11 @@ class YouTubePlaylistManager:
             liked = self.filter_by_duration(liked, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
         return liked[:limit]
 
-    def discover_by_queries(self, queries, per_query=5, max_duration_seconds=None):
+    def discover_by_queries(self, queries, per_query=5, max_duration_seconds=None, target_unique=None):
         if not self.service:
             self.authenticate()
         found = []
+        seen = set()
         for q in queries:
             try:
                 resp = self.service.search().list(
@@ -448,12 +471,17 @@ class YouTubePlaylistManager:
                 ).execute()
                 for it in resp.get('items', []):
                     vid = it['id'].get('videoId')
-                    if vid:
+                    if vid and vid not in seen:
+                        seen.add(vid)
                         found.append(vid)
+                        if target_unique and len(found) >= target_unique:
+                            break
             except Exception:
                 continue
+            if target_unique and len(found) >= target_unique:
+                break
         # garder uniques
-        uniq = list(dict.fromkeys(found))
+        uniq = found
         # filtrer par durée si spécifié
         if max_duration_seconds:
             uniq = self.filter_by_duration(uniq, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
@@ -472,6 +500,8 @@ class YouTubePlaylistManager:
         liked_limit = config.get('max_from_liked', 12)
         discovery_limit = config.get('max_from_discovery', playlist_size)
         search_results_per_query = config.get('search_results_per_query', 10)
+        query_budget_multiplier = float(config.get('query_budget_multiplier', 2.0))
+        hard_max_queries = int(config.get('max_search_queries', 24))
 
         today_seed = int(date.today().strftime('%Y%m%d'))
         random.seed(today_seed)
@@ -482,12 +512,27 @@ class YouTubePlaylistManager:
 
         discovered = []
         seen_discovered = set()
-        query_batches = [adaptive_queries, exploration_queries]
-        target_pool = max(playlist_size * 4, 80)
-        for query_batch in query_batches:
+        target_pool = max(playlist_size * 2, playlist_size + 20)
+        query_budget = max(6, int(playlist_size * query_budget_multiplier))
+        query_budget = min(query_budget, hard_max_queries)
+        adaptive_budget = max(3, int(query_budget * 0.65))
+        exploration_budget = max(2, query_budget - adaptive_budget)
+        limited_batches = [
+            self._limit_queries(adaptive_queries, adaptive_budget),
+            self._limit_queries(exploration_queries, exploration_budget),
+        ]
+        for query_batch in limited_batches:
             if not query_batch:
                 continue
-            batch_results = self.discover_by_queries(query_batch, per_query=search_results_per_query, max_duration_seconds=max_duration)
+            needed = max(0, target_pool - len(discovered))
+            if needed <= 0:
+                break
+            batch_results = self.discover_by_queries(
+                query_batch,
+                per_query=search_results_per_query,
+                max_duration_seconds=max_duration,
+                target_unique=needed
+            )
             for vid in batch_results:
                 if vid in seen_discovered:
                     continue
@@ -498,7 +543,12 @@ class YouTubePlaylistManager:
 
         if len(discovered) < target_pool:
             fallback_queries = ['official audio', 'music video', 'song']
-            fallback_results = self.discover_by_queries(fallback_queries, per_query=search_results_per_query, max_duration_seconds=max_duration)
+            fallback_results = self.discover_by_queries(
+                fallback_queries,
+                per_query=search_results_per_query,
+                max_duration_seconds=max_duration,
+                target_unique=max(0, target_pool - len(discovered))
+            )
             for vid in fallback_results:
                 if vid in seen_discovered:
                     continue
@@ -529,6 +579,7 @@ class YouTubePlaylistManager:
         max_exploration = min(discovery_limit, max(6, int(max_playlist_items * max(0.20, 0.45 - (int(state.get('run_count', 0) or 0) * 0.01)))))
         selected = []
         selected_ids = set()
+        selected_titles = set()
         channel_counts = Counter()
         selected_duration = 0
 
@@ -540,8 +591,13 @@ class YouTubePlaylistManager:
             channel = entry['channel'] or 'unknown'
             if channel_counts[channel] >= 2:
                 continue
+            canonical_title = self._canonical_title(entry.get('title', ''))
+            if canonical_title and canonical_title in selected_titles:
+                continue
             selected.append(entry)
             selected_ids.add(entry['id'])
+            if canonical_title:
+                selected_titles.add(canonical_title)
             channel_counts[channel] += 1
             selected_duration += entry['seconds']
 
@@ -553,8 +609,13 @@ class YouTubePlaylistManager:
             channel = entry['channel'] or 'unknown'
             if channel_counts[channel] >= 3:
                 continue
+            canonical_title = self._canonical_title(entry.get('title', ''))
+            if canonical_title and canonical_title in selected_titles:
+                continue
             selected.append(entry)
             selected_ids.add(entry['id'])
+            if canonical_title:
+                selected_titles.add(canonical_title)
             channel_counts[channel] += 1
             selected_duration += entry['seconds']
 

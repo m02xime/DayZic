@@ -102,6 +102,7 @@ class YouTubePlaylistManager:
             'latin': ['latin', 'reggaeton', 'bachata', 'salsa', 'mambo'],
             'ambient': ['ambient', 'lofi', 'chill', 'instrumental', 'study'],
             'soul': ['soul', 'funk', 'gospel', 'blues', 'jazz'],
+            'techno': ['techno', 'hardstyle', 'hardcore', 'hardtek', 'nightcore'],
         }
         hints = []
         for style, keywords in style_map.items():

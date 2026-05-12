@@ -5,7 +5,7 @@ import re
 import unicodedata
 import sys
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -24,11 +24,12 @@ class YouTubePlaylistManager:
     def _default_learning_state(self):
         return {
             'run_count': 0,
-            'videos': {},
-            'channels': {},
-            'tokens': {},
-            'styles': {},
+            'videos': {},              # {video_id: {selection_count, last_run_date, title, channel}}
+            'channels': {},            # {channel: {weight, count, last_decay_run}}
+            'tokens': {},              # {token: {weight, count, last_decay_run}}
+            'styles': {},              # {style: {weight, count, last_decay_run}}
             'last_run': None,
+            'state_created_date': None, # Pour tracker la création de l'état
         }
 
     def load_learning_state(self):
@@ -53,7 +54,6 @@ class YouTubePlaylistManager:
             try:
                 os.replace(tmp, LEARNING_STATE_FILE)
             except Exception:
-                # fallback to rename if replace not available
                 os.rename(tmp, LEARNING_STATE_FILE)
         except Exception as e:
             print(f"Erreur écriture {LEARNING_STATE_FILE}: {e}", file=sys.stderr)
@@ -78,12 +78,9 @@ class YouTubePlaylistManager:
     def _canonical_title(self, title):
         """Retourne une version canonique du titre pour éviter les doublons de morceau."""
         normalized = self._normalize_text(title or '')
-        # Enlève le contenu entre parenthèses/crochets : (Live), [Remastered], etc.
         normalized = re.sub(r'[\(\[].*?[\)\]]', ' ', normalized)
-        # Uniformise séparateurs fréquents dans les titres YouTube.
         normalized = normalized.replace('-', ' ').replace('_', ' ')
         tokens = re.findall(r"[a-z0-9]+", normalized)
-        # Retire les marqueurs de version/format, pas le "coeur" du morceau.
         version_noise = {
             'official', 'video', 'audio', 'lyrics', 'lyric', 'remastered', 'remaster', 'hd', 'hq', '4k',
             'live', 'edit', 'version', 'visualizer', 'mv', 'clip', 'uncut', 'extended', 'instrumental',
@@ -119,7 +116,7 @@ class YouTubePlaylistManager:
         try:
             for i in range(0, len(video_ids), 50):
                 batch = video_ids[i:i + 50]
-                resp = self.service.videos().list(part='snippet,contentDetails', id=','.join(batch), maxResults=50).execute()
+                resp = self.service.videos().list(part='snippet,contentDetails,statistics', id=','.join(batch), maxResults=50).execute()
                 items.extend(resp.get('items', []))
         except Exception:
             return []
@@ -129,10 +126,22 @@ class YouTubePlaylistManager:
         snippet = item.get('snippet', {})
         return str(snippet.get('categoryId', '')) == '10'
 
-    def _source_bonus(self, video_id, liked_ids):
-        if video_id in liked_ids:
-            return 1.0
-        return 0.6
+    def _popularity_bonus(self, item):
+        """Bonus basé sur les statistiques YouTube de la vidéo (vues, tendances)."""
+        statistics = item.get('statistics', {})
+        view_count = int(statistics.get('viewCount', 0) or 0)
+        
+        # Bonus progressif par tranche de vues (sans limite de chaîne)
+        if view_count >= 10_000_000:
+            return 1.0  # Très populaire
+        elif view_count >= 1_000_000:
+            return 0.8
+        elif view_count >= 100_000:
+            return 0.6
+        elif view_count >= 10_000:
+            return 0.4
+        else:
+            return 0.2  # Très niche
 
     def _duration_score(self, seconds, target_seconds, max_duration_seconds):
         if seconds < 61:
@@ -143,7 +152,8 @@ class YouTubePlaylistManager:
         score = 1.0 - min(distance / float(spread), 1.0)
         return max(0.0, score)
 
-    def _score_candidate(self, item, state, liked_ids, config):
+    def _score_candidate(self, item, state, config, is_mainstream=True):
+        """Score une vidéo candidate. is_mainstream=True pour 70% populaire, False pour 30% découverte."""
         video_id = item.get('id')
         snippet = item.get('snippet', {})
         content_details = item.get('contentDetails', {})
@@ -167,28 +177,41 @@ class YouTubePlaylistManager:
         selection_count = int(video_entry.get('selection_count', 0) or 0)
         novelty_score = 1.4 if selection_count == 0 else max(0.15, 1.2 / (selection_count + 1))
 
-        recent_run = int(video_entry.get('last_run', 0) or 0)
-        run_gap = max(0, int(state.get('run_count', 0)) - recent_run)
-        recency_penalty = 1.0
-        if run_gap <= 1:
-            recency_penalty = 0.25
-        elif run_gap <= 3:
-            recency_penalty = 0.6
-        elif run_gap <= 7:
-            recency_penalty = 0.85
+        # Cooldown 2 jours: vidéos jouées récemment sont exclues ou pénalisées
+        last_run_date = video_entry.get('last_run_date')
+        if last_run_date:
+            last_date = date.fromisoformat(last_run_date)
+            days_since = (date.today() - last_date).days
+            if days_since < 2:
+                return None  # Exclusion complète pour 2 jours
+            elif days_since < 7:
+                novelty_score *= 0.4  # Pénalité importante
 
         duration_score = self._duration_score(seconds, target_seconds, max_duration_seconds)
-        source_score = self._source_bonus(video_id, liked_ids)
+        popularity_score = self._popularity_bonus(item)  # Basé sur vues YouTube
         music_bonus = 1.0 if self._is_music_video(item) else 0.0
 
-        total = (
-            2.0 * source_score +
-            2.5 * novelty_score +
-            2.0 * duration_score +
-            1.8 * token_score +
-            1.0 * channel_score +
-            1.5 * music_bonus
-        ) * recency_penalty
+        # Ratio différent selon mainstream (70%) vs découverte (30%)
+        if is_mainstream:
+            # Favoriser popularité + harmonie avec les préférences passées
+            total = (
+                2.5 * popularity_score +
+                2.0 * novelty_score +
+                2.0 * duration_score +
+                1.5 * token_score +
+                0.8 * channel_score +
+                1.2 * music_bonus
+            )
+        else:
+            # Favoriser la découverte et diversité
+            total = (
+                1.2 * popularity_score +
+                2.5 * novelty_score +
+                1.8 * duration_score +
+                1.2 * token_score +
+                0.6 * channel_score +
+                1.0 * music_bonus
+            )
 
         return {
             'id': video_id,
@@ -285,40 +308,71 @@ class YouTubePlaylistManager:
             return []
         return queries[:limit]
 
+    def _apply_temporal_decay(self, state, config):
+        """Applique un decay temporel aux scores (ancien = moins de poids)."""
+        current_run = state.get('run_count', 0)
+        decay_factor = config.get('decay_factor', 0.95)  # 5% de déclin par run
+        
+        for token_entry in state.get('tokens', {}).values():
+            last_decay_run = token_entry.get('last_decay_run', current_run)
+            runs_elapsed = max(0, current_run - last_decay_run)
+            if runs_elapsed > 0:
+                token_entry['weight'] = float(token_entry.get('weight', 0.0)) * (decay_factor ** runs_elapsed)
+                token_entry['last_decay_run'] = current_run
+        
+        for channel_entry in state.get('channels', {}).values():
+            last_decay_run = channel_entry.get('last_decay_run', current_run)
+            runs_elapsed = max(0, current_run - last_decay_run)
+            if runs_elapsed > 0:
+                channel_entry['weight'] = float(channel_entry.get('weight', 0.0)) * (decay_factor ** runs_elapsed)
+                channel_entry['last_decay_run'] = current_run
+        
+        for style_entry in state.get('styles', {}).values():
+            last_decay_run = style_entry.get('last_decay_run', current_run)
+            runs_elapsed = max(0, current_run - last_decay_run)
+            if runs_elapsed > 0:
+                style_entry['weight'] = float(style_entry.get('weight', 0.0)) * (decay_factor ** runs_elapsed)
+                style_entry['last_decay_run'] = current_run
+
     def _update_learning_state(self, state, selected_items):
         state['run_count'] = int(state.get('run_count', 0) or 0) + 1
         state['last_run'] = date.today().isoformat()
+        if not state.get('state_created_date'):
+            state['state_created_date'] = date.today().isoformat()
+        
         videos = state.setdefault('videos', {})
         channels = state.setdefault('channels', {})
         tokens = state.setdefault('tokens', {})
 
+        today_iso = date.today().isoformat()
+        
         for item in selected_items:
             video_id = item['id']
             snippet = item.get('snippet', {})
             title = snippet.get('title', '')
             channel_title = snippet.get('channelTitle', '')
 
-            video_entry = videos.get(video_id, {'selection_count': 0, 'last_run': 0})
+            video_entry = videos.get(video_id, {'selection_count': 0, 'last_run_date': None})
             video_entry['selection_count'] = int(video_entry.get('selection_count', 0) or 0) + 1
-            video_entry['last_run'] = state['run_count']
+            video_entry['last_run_date'] = today_iso  # Enregistrer la date exacte
             video_entry['title'] = title
             video_entry['channel'] = channel_title
             videos[video_id] = video_entry
 
-            channel_entry = channels.get(channel_title, {'weight': 0.0, 'count': 0})
+            channel_entry = channels.get(channel_title, {'weight': 0.0, 'count': 0, 'last_decay_run': 0})
             channel_entry['weight'] = float(channel_entry.get('weight', 0.0) or 0.0) + 1.0
             channel_entry['count'] = int(channel_entry.get('count', 0) or 0) + 1
             channels[channel_title] = channel_entry
 
             for token in self._music_keywords(title):
-                token_entry = tokens.get(token, {'weight': 0.0, 'count': 0})
+                token_entry = tokens.get(token, {'weight': 0.0, 'count': 0, 'last_decay_run': 0})
                 token_entry['weight'] = float(token_entry.get('weight', 0.0) or 0.0) + 1.0
                 token_entry['count'] = int(token_entry.get('count', 0) or 0) + 1
                 tokens[token] = token_entry
 
             styles = state.setdefault('styles', {})
             for style in self._style_hints(title):
-                style_entry = styles.get(style, {'weight': 0.0, 'count': 0})
+                style_entry = styles.get(style, {'weight': 0.0, 'count': 0, 'last_decay_run': 0})
                 style_entry['weight'] = float(style_entry.get('weight', 0.0) or 0.0) + 1.0
                 style_entry['count'] = int(style_entry.get('count', 0) or 0) + 1
                 styles[style] = style_entry
@@ -331,16 +385,13 @@ class YouTubePlaylistManager:
                 try:
                     self.creds.refresh(Request())
                 except Exception as e:
-                    # Token refresh a échoué (expiré, révoqué, etc.)
                     if not interactive:
                         raise RuntimeError(f'Token expiré ou révoqué et mode non-interactif: impossible de refaire OAuth. Détail: {str(e)}')
-                    # En mode interactif, on relance l'OAuth complet
                     print(f"⚠️  Impossible de rafraîchir le token: {str(e)}", file=sys.stderr)
                     print("Relancement du flow OAuth complet...", file=sys.stderr)
                     self.creds = None
             
             if not self.creds:
-                # Relancer l'OAuth (soit token absent, soit refresh échoué en mode interactif)
                 if not os.path.exists(CREDENTIALS_FILE):
                     raise FileNotFoundError('Placez votre credentials.json (OAuth client) à la racine du projet')
                 with open(CREDENTIALS_FILE, 'r', encoding='utf8') as file_handle:
@@ -362,13 +413,11 @@ class YouTubePlaylistManager:
     def get_or_create_playlist(self, title):
         if not self.service:
             self.authenticate()
-        # chercher parmi les playlists du channel
         req = self.service.playlists().list(part='snippet', mine=True, maxResults=50)
         resp = req.execute()
         for pl in resp.get('items', []):
             if pl['snippet']['title'] == title:
                 return pl['id']
-        # créer
         body = {
             'snippet': {'title': title, 'description': 'Playlist générée automatiquement par DayZic'},
             'status': {'privacyStatus': 'public'}
@@ -377,7 +426,6 @@ class YouTubePlaylistManager:
         return created['id']
 
     def clear_playlist(self, playlist_id):
-        # supprimer tous les items de la playlist
         if not self.service:
             self.authenticate()
         nextPageToken = None
@@ -396,7 +444,6 @@ class YouTubePlaylistManager:
                 pass
 
     def replace_playlist_items(self, playlist_id, video_ids):
-        # vide la playlist puis ajoute les nouveaux items (ordre donné)
         self.clear_playlist(playlist_id)
         for vid in video_ids:
             body = {'snippet': {'playlistId': playlist_id, 'resourceId': {'kind': 'youtube#video', 'videoId': vid}}}
@@ -423,7 +470,6 @@ class YouTubePlaylistManager:
             return video_ids
         filtered = []
         try:
-            # traiter par batch de 50 (limite API)
             for i in range(0, len(video_ids), 50):
                 batch = video_ids[i:i+50]
                 resp = self.service.videos().list(part='contentDetails', id=','.join(batch), maxResults=50).execute()
@@ -436,36 +482,33 @@ class YouTubePlaylistManager:
                         continue
                     filtered.append(item['id'])
         except Exception:
-            return video_ids  # si erreur, retourner tout
+            return video_ids
         return filtered
 
-    def fetch_liked_videos(self, limit=20, max_duration_seconds=None):
-        # essaye de lire la playlist spéciale "Liked videos" (id 'LL')
+    def fetch_trending_videos(self, query, limit=20, max_duration_seconds=None):
+        """Récupère des vidéos tendances par requête (remplace fetch_liked_videos)."""
         if not self.service:
             self.authenticate()
-        liked = []
+        found = []
         try:
-            nextPageToken = None
-            # récupérer plus que nécessaire pour compenser le filtrage par durée
-            fetch_limit = limit * 3 if max_duration_seconds else limit
-            while len(liked) < fetch_limit:
-                resp = self.service.playlistItems().list(part='snippet', playlistId='LL', maxResults=50, pageToken=nextPageToken).execute()
-                for it in resp.get('items', []):
-                    vid = it['snippet']['resourceId'].get('videoId')
-                    if vid:
-                        liked.append(vid)
-                        if len(liked) >= fetch_limit:
-                            break
-                nextPageToken = resp.get('nextPageToken')
-                if not nextPageToken:
-                    break
+            resp = self.service.search().list(
+                part='id,snippet',
+                q=query,
+                type='video',
+                videoCategoryId='10',
+                maxResults=limit * 2,
+                order='viewCount',  # Basé sur les vues, pas les likes perso
+                publishedAfter='2023-01-01'  # Éviter trop ancien
+            ).execute()
+            for it in resp.get('items', []):
+                vid = it['id'].get('videoId')
+                if vid:
+                    found.append(vid)
         except Exception:
-            # accès possible non autorisé; retourner vide
             return []
-        # filtrer par durée si spécifié
         if max_duration_seconds:
-            liked = self.filter_by_duration(liked, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
-        return liked[:limit]
+            found = self.filter_by_duration(found, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
+        return found[:limit]
 
     def discover_by_queries(self, queries, per_query=5, max_duration_seconds=None, target_unique=None):
         if not self.service:
@@ -493,9 +536,7 @@ class YouTubePlaylistManager:
                 continue
             if target_unique and len(found) >= target_unique:
                 break
-        # garder uniques
         uniq = found
-        # filtrer par durée si spécifié
         if max_duration_seconds:
             uniq = self.filter_by_duration(uniq, min_duration_seconds=61, max_duration_seconds=max_duration_seconds)
         return uniq
@@ -505,12 +546,15 @@ class YouTubePlaylistManager:
             self.authenticate()
 
         state = self.load_learning_state()
+        
+        # Appliquer decay temporel avant de commencer
+        self._apply_temporal_decay(state, config)
+        
         max_duration = config.get('max_duration_seconds')
         min_duration = config.get('min_duration_seconds', 61)
         playlist_size = config.get('playlist_size', 40)
         target_playlist_duration_seconds = config.get('target_playlist_duration_seconds', 7200)
         max_playlist_items = config.get('max_playlist_items', max(playlist_size, 60))
-        liked_limit = config.get('max_from_liked', 12)
         discovery_limit = config.get('max_from_discovery', playlist_size)
         search_results_per_query = config.get('search_results_per_query', 10)
         query_budget_multiplier = float(config.get('query_budget_multiplier', 2.0))
@@ -519,7 +563,13 @@ class YouTubePlaylistManager:
         today_seed = int(date.today().strftime('%Y%m%d'))
         random.seed(today_seed)
 
-        liked = self.fetch_liked_videos(limit=liked_limit, max_duration_seconds=max_duration)
+        # Utiliser fetch_trending_videos au lieu de fetch_liked_videos
+        # Récupérer les trending par genre (70% mainstream)
+        trending_videos = []
+        for genre in config.get('genres', [])[:3]:
+            trending = self.fetch_trending_videos(query=f"{genre} trending", limit=8, max_duration_seconds=max_duration)
+            trending_videos.extend(trending)
+        
         adaptive_queries = self._build_adaptive_queries(state, config)
         exploration_queries = self._build_exploration_queries(state, config)
 
@@ -570,10 +620,10 @@ class YouTubePlaylistManager:
                 if len(discovered) >= target_pool:
                     break
 
-        candidate_ids = list(dict.fromkeys(liked + discovered))
+        # Combiner trending + discovered
+        candidate_ids = list(dict.fromkeys(trending_videos + discovered))
         metadata_items = self._fetch_video_metadata(candidate_ids)
 
-        liked_ids = set(liked)
         scored_items = []
         for item in metadata_items:
             snippet = item.get('snippet', {})
@@ -585,7 +635,13 @@ class YouTubePlaylistManager:
                 continue
             if not self._is_music_video(item):
                 continue
-            scored_items.append(self._score_candidate(item, state, liked_ids, config))
+            
+            # Déterminer si c'est mainstream (70%) ou découverte (30%)
+            is_mainstream = len(scored_items) < int(playlist_size * 0.7)
+            
+            scored = self._score_candidate(item, state, config, is_mainstream=is_mainstream)
+            if scored:  # Peut être None si cooldown 2 jours
+                scored_items.append(scored)
 
         scored_items.sort(key=lambda entry: (entry['score'], entry['novelty'], entry['seconds']), reverse=True)
 

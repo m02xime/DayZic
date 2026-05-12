@@ -5,6 +5,10 @@ on:
     - cron: '0 5 * * *' # chaque jour à 05:00 UTC
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   update-playlist:
     runs-on: ubuntu-latest
@@ -28,6 +32,41 @@ jobs:
         run: |
           echo "$CREDS_JSON" > credentials.json
           echo "$TOKEN_JSON" > token.json
+
+      - name: Restore previous dayzic state artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: daily.yml
+          workflow_conclusion: success
+          name: dayzic-state
+          path: .
+          if_no_artifact_found: warn
+
+      - name: Restore latest token backup artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: daily.yml
+          workflow_conclusion: success
+          name: token-backup
+          path: .
+          if_no_artifact_found: warn
+
+      - name: Verify restored state and token
+        run: |
+          if [ -f dayzic_state.json ]; then
+            echo "Etat restaure depuis l'artefact precedent."
+            ls -l dayzic_state.json
+          else
+            echo "Aucun artefact de state trouve, initialisation a zero pour ce run."
+          fi
+          if [ -f token.json ]; then
+            echo "token.json present (secret ou backup artefact)."
+            ls -l token.json
+          else
+            echo "token.json absent: verifier GOOGLE_TOKEN."
+          fi
       
       - name: Run update
         run: |
@@ -45,6 +84,7 @@ jobs:
           name: dayzic-state
           path: dayzic_state.json
           retention-days: 7
+          if-no-files-found: warn
 
       - name: Upload updated token (if changed)
         if: always()
@@ -52,5 +92,6 @@ jobs:
         with:
           name: token-backup
           path: token.json
-          retention-days: 1
+          retention-days: 7
+          if-no-files-found: warn
 

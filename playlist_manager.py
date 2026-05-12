@@ -328,8 +328,19 @@ class YouTubePlaylistManager:
             self.creds = Credentials.from_authorized_user_file(TOKEN_FILE, self.scopes)
         if not self.creds or not self.creds.valid:
             if self.creds and self.creds.expired and self.creds.refresh_token:
-                self.creds.refresh(Request())
-            else:
+                try:
+                    self.creds.refresh(Request())
+                except Exception as e:
+                    # Token refresh a échoué (expiré, révoqué, etc.)
+                    if not interactive:
+                        raise RuntimeError(f'Token expiré ou révoqué et mode non-interactif: impossible de refaire OAuth. Détail: {str(e)}')
+                    # En mode interactif, on relance l'OAuth complet
+                    print(f"⚠️  Impossible de rafraîchir le token: {str(e)}", file=sys.stderr)
+                    print("Relancement du flow OAuth complet...", file=sys.stderr)
+                    self.creds = None
+            
+            if not self.creds:
+                # Relancer l'OAuth (soit token absent, soit refresh échoué en mode interactif)
                 if not os.path.exists(CREDENTIALS_FILE):
                     raise FileNotFoundError('Placez votre credentials.json (OAuth client) à la racine du projet')
                 with open(CREDENTIALS_FILE, 'r', encoding='utf8') as file_handle:
@@ -342,6 +353,7 @@ class YouTubePlaylistManager:
                     raise RuntimeError('Token expiré ou absent et mode non-interactif: impossible de refaire OAuth. Vérifiez que token.json existe et est valide.')
                 flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, self.scopes)
                 self.creds = flow.run_local_server(port=0)
+            
             with open(TOKEN_FILE, 'w', encoding='utf8') as token:
                 token.write(self.creds.to_json())
         self.service = build('youtube', 'v3', credentials=self.creds)

@@ -94,12 +94,11 @@ class YouTubePlaylistManager:
         style_map = {
             'rap': ['rap', 'hip hop', 'hiphop', 'trap', 'drill', 'rnb', 'fr rap', 'french rap'],
             'rock': ['rock', 'alternative', 'indie', 'punk', 'metal', 'grunge'],
-            'pop': ['pop', 'dance', 'electro', 'edm', 'house', 'synth'],
             'shatta': ['shatta', 'dancehall', 'reggae', 'afrobeats', 'afro'],
             'latin': ['latin', 'reggaeton', 'bachata', 'salsa', 'mambo'],
             'ambient': ['ambient', 'lofi', 'chill', 'instrumental', 'study'],
             'soul': ['soul', 'funk', 'gospel', 'blues', 'jazz'],
-            'techno': ['techno', 'hardstyle', 'hardcore', 'hardtek', 'nightcore'],
+            'techno': ['tek', 'techno', 'hardstyle', 'hardcore', 'hardtek', 'nightcore'],
         }
         hints = []
         for style, keywords in style_map.items():

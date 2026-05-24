@@ -25,15 +25,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       
-      - name: Write credentials
-        env:
-          CREDS_JSON: ${{ secrets.GOOGLE_CREDENTIALS }}
-          TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN }}
-        run: |
-          # Write secrets as raw JSON (preserve newlines and quotes)
-          printf '%s' "$CREDS_JSON" > credentials.json
-          printf '%s' "$TOKEN_JSON" > token.json
-
       - name: Restore previous dayzic state artifact
         uses: dawidd6/action-download-artifact@v21
         with:
@@ -54,43 +45,15 @@ jobs:
           path: .
           if_no_artifact_found: warn
 
-      - name: Analyze token artifact and secrets
+      - name: Write credentials
+        env:
+          CREDS_JSON: ${{ secrets.GOOGLE_CREDENTIALS }}
+          TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN }}
         run: |
-          python - <<'PY'
-          import json
-          import os
+          # Write secrets as raw JSON (preserve newlines and quotes)
+          printf '%s' "$CREDS_JSON" > credentials.json
+          printf '%s' "$TOKEN_JSON" > token.json
 
-          def describe_token(path, label):
-            if not os.path.exists(path):
-              print(f"{label}: missing")
-              return
-            try:
-              with open(path, "r", encoding="utf8") as fh:
-                data = json.load(fh)
-              has_refresh = bool(data.get("refresh_token"))
-              expiry = data.get("expiry") or data.get("expires_at") or "unknown"
-              print(f"{label}: ok, refresh_token={has_refresh}, expiry={expiry}")
-            except Exception as exc:
-              print(f"{label}: invalid json ({exc})")
-
-          describe_token("token.json", "token.json")
-          describe_token("credentials.json", "credentials.json")
-          PY
-
-      - name: Verify restored state and token
-        run: |
-          if [ -f dayzic_state.json ]; then
-            echo "Etat restaure depuis l'artefact precedent."
-            ls -l dayzic_state.json
-          else
-            echo "Aucun artefact de state trouve, initialisation a zero pour ce run."
-          fi
-          if [ -f token.json ]; then
-            echo "token.json present (secret ou backup artefact)."
-            ls -l token.json
-          else
-            echo "token.json absent: verifier GOOGLE_TOKEN."
-          fi
       
       - name: Run update
         run: |

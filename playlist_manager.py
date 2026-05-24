@@ -176,26 +176,32 @@ class YouTubePlaylistManager:
         selection_count = int(video_entry.get('selection_count', 0) or 0)
         novelty_score = 1.4 if selection_count == 0 else max(0.15, 1.2 / (selection_count + 1))
 
-        # Cooldown 2 jours: vidéos jouées récemment sont exclues ou pénalisées
+        # Cooldown: evite les replays trop proches
         last_run_date = video_entry.get('last_run_date')
         if last_run_date:
             last_date = date.fromisoformat(last_run_date)
             days_since = (date.today() - last_date).days
-            if days_since < 2:
-                return None  # Exclusion complète pour 2 jours
-            elif days_since < 7:
-                novelty_score *= 0.4  # Pénalité importante
+            cooldown_days = int(config.get('recent_cooldown_days', 10))
+            penalty_days = int(config.get('recent_penalty_days', 30))
+            if days_since < cooldown_days:
+                return None  # Exclusion complète
+            elif days_since < penalty_days:
+                novelty_score *= 0.2  # Pénalité forte
 
         duration_score = self._duration_score(seconds, target_seconds, max_duration_seconds)
         popularity_score = self._popularity_bonus(item)  # Basé sur vues YouTube
         music_bonus = 1.0 if self._is_music_video(item) else 0.0
 
-        # Ratio différent selon mainstream (70%) vs découverte (30%)
+        # Ratio différent selon mainstream vs découverte
+        pop_weight_main = float(config.get('popularity_weight_mainstream', 1.2))
+        pop_weight_disc = float(config.get('popularity_weight_discovery', 0.6))
+        nov_weight_main = float(config.get('novelty_weight_mainstream', 2.6))
+        nov_weight_disc = float(config.get('novelty_weight_discovery', 3.4))
         if is_mainstream:
             # Favoriser popularité + harmonie avec les préférences passées
             total = (
-                2.5 * popularity_score +
-                2.0 * novelty_score +
+                pop_weight_main * popularity_score +
+                nov_weight_main * novelty_score +
                 2.0 * duration_score +
                 1.5 * token_score +
                 0.8 * channel_score +
@@ -204,8 +210,8 @@ class YouTubePlaylistManager:
         else:
             # Favoriser la découverte et diversité
             total = (
-                1.2 * popularity_score +
-                2.5 * novelty_score +
+                pop_weight_disc * popularity_score +
+                nov_weight_disc * novelty_score +
                 1.8 * duration_score +
                 1.2 * token_score +
                 0.6 * channel_score +
@@ -496,7 +502,7 @@ class YouTubePlaylistManager:
                 type='video',
                 videoCategoryId='10',
                 maxResults=limit * 2,
-                order='viewCount',  # Basé sur les vues, pas les likes perso
+                order='relevance',
                 publishedAfter='2023-01-01'  # Éviter trop ancien
             ).execute()
             for it in resp.get('items', []):
@@ -563,10 +569,12 @@ class YouTubePlaylistManager:
         random.seed(today_seed)
 
         # Utiliser fetch_trending_videos au lieu de fetch_liked_videos
-        # Récupérer les trending par genre (70% mainstream)
+        # Récupérer un petit quota de trending par genre
         trending_videos = []
-        for genre in config.get('genres', [])[:3]:
-            trending = self.fetch_trending_videos(query=f"{genre} trending", limit=8, max_duration_seconds=max_duration)
+        max_trending_genres = int(config.get('max_trending_genres', 2))
+        trending_per_genre = int(config.get('trending_per_genre', 4))
+        for genre in config.get('genres', [])[:max_trending_genres]:
+            trending = self.fetch_trending_videos(query=f"{genre} trending", limit=trending_per_genre, max_duration_seconds=max_duration)
             trending_videos.extend(trending)
         
         adaptive_queries = self._build_adaptive_queries(state, config)
@@ -635,8 +643,9 @@ class YouTubePlaylistManager:
             if not self._is_music_video(item):
                 continue
             
-            # Déterminer si c'est mainstream (70%) ou découverte (30%)
-            is_mainstream = len(scored_items) < int(playlist_size * 0.7)
+            # Déterminer si c'est mainstream ou découverte
+            mainstream_ratio = float(config.get('mainstream_ratio', 0.5))
+            is_mainstream = len(scored_items) < int(playlist_size * mainstream_ratio)
             
             scored = self._score_candidate(item, state, config, is_mainstream=is_mainstream)
             if scored:  # Peut être None si cooldown 2 jours
@@ -644,7 +653,8 @@ class YouTubePlaylistManager:
 
         scored_items.sort(key=lambda entry: (entry['score'], entry['novelty'], entry['seconds']), reverse=True)
 
-        max_exploration = min(discovery_limit, max(6, int(max_playlist_items * max(0.20, 0.45 - (int(state.get('run_count', 0) or 0) * 0.01)))))
+        min_exploration_ratio = float(config.get('min_exploration_ratio', 0.45))
+        max_exploration = min(discovery_limit, max(10, int(max_playlist_items * max(0.30, min_exploration_ratio - (int(state.get('run_count', 0) or 0) * 0.01)))))
         selected = []
         selected_ids = set()
         selected_titles = set()

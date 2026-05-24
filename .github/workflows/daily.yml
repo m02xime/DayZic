@@ -30,8 +30,9 @@ jobs:
           CREDS_JSON: ${{ secrets.GOOGLE_CREDENTIALS }}
           TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN }}
         run: |
-          echo "$CREDS_JSON" > credentials.json
-          echo "$TOKEN_JSON" > token.json
+          # Write secrets as raw JSON (preserve newlines and quotes)
+          printf '%s' "$CREDS_JSON" > credentials.json
+          printf '%s' "$TOKEN_JSON" > token.json
 
       - name: Restore previous dayzic state artifact
         uses: dawidd6/action-download-artifact@v21

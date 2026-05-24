@@ -54,6 +54,29 @@ jobs:
           path: .
           if_no_artifact_found: warn
 
+      - name: Analyze token artifact and secrets
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          def describe_token(path, label):
+            if not os.path.exists(path):
+              print(f"{label}: missing")
+              return
+            try:
+              with open(path, "r", encoding="utf8") as fh:
+                data = json.load(fh)
+              has_refresh = bool(data.get("refresh_token"))
+              expiry = data.get("expiry") or data.get("expires_at") or "unknown"
+              print(f"{label}: ok, refresh_token={has_refresh}, expiry={expiry}")
+            except Exception as exc:
+              print(f"{label}: invalid json ({exc})")
+
+          describe_token("token.json", "token.json")
+          describe_token("credentials.json", "credentials.json")
+          PY
+
       - name: Verify restored state and token
         run: |
           if [ -f dayzic_state.json ]; then
